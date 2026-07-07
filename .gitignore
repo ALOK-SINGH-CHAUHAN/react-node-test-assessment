@@ -1,0 +1,15 @@
+# Dependency directories
+node_modules/
+app/node_modules/
+api/node_modules/
+
+# Local env files
+.env
+app/.env
+api/.env
+
+# Uploads and logs
+api/uploads/
+*.log
+.cache/
+.DS_Store

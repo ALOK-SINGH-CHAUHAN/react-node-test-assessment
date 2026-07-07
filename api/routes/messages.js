@@ -1,8 +1,30 @@
 const express = require('express');
 const router = express.Router();
+const Pusher = require('pusher');
 const Message = require('../models/Message');
 const upload = require('../middleware/upload');
 const path = require('path');
+
+// Initialize Pusher conditionally
+let pusher = null;
+const isPusherConfigured = 
+  process.env.PUSHER_APP_ID && 
+  process.env.PUSHER_KEY && 
+  process.env.PUSHER_SECRET && 
+  process.env.PUSHER_CLUSTER;
+
+if (isPusherConfigured) {
+  pusher = new Pusher({
+    appId: process.env.PUSHER_APP_ID,
+    key: process.env.PUSHER_KEY,
+    secret: process.env.PUSHER_SECRET,
+    cluster: process.env.PUSHER_CLUSTER,
+    useTLS: true
+  });
+  console.log('Pusher initialized on backend');
+} else {
+  console.warn('Pusher credentials missing in .env. Realtime updates are disabled.');
+}
 
 // Get all messages
 router.get('/', async (req, res) => {
@@ -15,6 +37,25 @@ router.get('/', async (req, res) => {
   } catch (error) {
     console.error('Error fetching messages:', error);
     res.status(500).json({ success: false, error: 'Failed to fetch messages' });
+  }
+});
+
+// Search messages by term
+router.get('/search', async (req, res) => {
+  try {
+    const { q } = req.query;
+    if (!q || q.trim() === '') {
+      return res.status(400).json({
+        success: false,
+        error: 'Search query parameter "q" cannot be empty'
+      });
+    }
+
+    const messages = await Message.search(q.trim());
+    res.json({ success: true, messages });
+  } catch (error) {
+    console.error('Error searching messages:', error);
+    res.status(500).json({ success: false, error: 'Failed to search messages' });
   }
 });
 
@@ -38,6 +79,12 @@ router.post('/', async (req, res) => {
     }
 
     const newMessage = await Message.create(username, message.trim());
+
+    if (pusher) {
+      pusher.trigger('messages', 'new-message', newMessage).catch((err) => {
+        console.error('Failed to trigger Pusher event for new message:', err);
+      });
+    }
 
     res.status(201).json({ success: true, message: newMessage });
   } catch (error) {
@@ -70,6 +117,12 @@ router.post('/with-image', upload.single('image'), async (req, res) => {
     const messageText = message ? message.trim() : '';
 
     const newMessage = await Message.create(username, messageText, imageUrl);
+
+    if (pusher) {
+      pusher.trigger('messages', 'new-message', newMessage).catch((err) => {
+        console.error('Failed to trigger Pusher event for new image message:', err);
+      });
+    }
 
     res.status(201).json({ success: true, message: newMessage });
   } catch (error) {
@@ -119,6 +172,12 @@ router.delete('/:id', async (req, res) => {
       return res.status(404).json({ 
         success: false, 
         error: 'Message not found' 
+      });
+    }
+
+    if (pusher) {
+      pusher.trigger('messages', 'message-deleted', { id: req.params.id }).catch((err) => {
+        console.error('Failed to trigger Pusher event for deleted message:', err);
       });
     }
 

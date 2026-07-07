@@ -18,7 +18,7 @@ class Message {
         new Date(b.created_at) - new Date(a.created_at)
       );
       const paginated = sorted.slice(offset, offset + limit);
-      return paginated.reverse(); // Reverse to show oldest first
+      return paginated; // Return newest first
     } catch (error) {
       console.error('Error fetching messages:', error);
       throw error;

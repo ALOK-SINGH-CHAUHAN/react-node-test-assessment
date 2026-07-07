@@ -1,10 +1,18 @@
 import React, { useState, useEffect, useRef } from 'react';
 import axios from 'axios';
+import { ToastProvider, useToast } from './context/ToastContext';
+import { PusherProvider, usePusher } from './context/PusherContext';
+import Header from './components/Header';
+import SearchBar from './components/SearchBar';
+import EmptyState from './components/EmptyState';
+import MessageCard from './components/MessageCard';
+import Composer from './components/Composer';
+import LoadingSkeleton from './components/LoadingSkeleton';
 import './App.css';
 
 const API_BASE_URL = process.env.REACT_APP_API_URL || 'http://localhost:3001';
 
-function App() {
+function AppContent() {
   const [messages, setMessages] = useState([]);
   const [username, setUsername] = useState('');
   const [messageText, setMessageText] = useState('');
@@ -12,20 +20,114 @@ function App() {
   const [imagePreview, setImagePreview] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
-  const messagesEndRef = useRef(null);
+  
+  // Search states
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchResults, setSearchResults] = useState([]);
+  const [searchLoading, setSearchLoading] = useState(false);
+  const [isSearching, setIsSearching] = useState(false);
+
+  // Auto-scroll & New Message states
+  const [unreadCount, setUnreadCount] = useState(0);
+  const [isDragging, setIsDragging] = useState(false);
+  
+  const { showToast } = useToast();
+  const { pusher } = usePusher();
+
+  const messagesContainerRef = useRef(null);
   const fileInputRef = useRef(null);
 
+  // Initial fetch of messages
   useEffect(() => {
     fetchMessages();
   }, []);
 
-  // Auto-scroll to bottom when new messages arrive
+  // Bind Pusher events
   useEffect(() => {
-    scrollToBottom();
-  }, [messages]);
+    if (!pusher) return;
 
-  const scrollToBottom = () => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    const channel = pusher.subscribe('messages');
+
+    channel.bind('new-message', (data) => {
+      setMessages((prev) => {
+        if (prev.some((msg) => msg.id === data.id)) return prev;
+
+        // Auto-scroll / unread indicator logic
+        if (messagesContainerRef.current) {
+          const scrollTop = messagesContainerRef.current.scrollTop;
+          // Since newest is at top, scrollTop === 0 is the top (newest)
+          // If user is scrolled near the top (< 100px), auto-scroll to top
+          if (scrollTop < 100) {
+            setTimeout(() => {
+              scrollToTop();
+              setUnreadCount(0);
+            }, 50);
+          } else {
+            // User is scrolled down, increment unread banner count
+            setUnreadCount((c) => c + 1);
+          }
+        }
+        return [data, ...prev]; // Prepend (newest first)
+      });
+    });
+
+    channel.bind('message-deleted', (data) => {
+      setMessages((prev) => prev.filter((msg) => msg.id !== data.id));
+      setSearchResults((prev) => prev.filter((msg) => msg.id !== data.id));
+    });
+
+    return () => {
+      channel.unbind_all();
+      channel.unsubscribe();
+    };
+  }, [pusher]);
+
+  // Debounced search effect
+  useEffect(() => {
+    const trimmedQuery = searchQuery.trim();
+    
+    if (trimmedQuery.length >= 1) {
+      setIsSearching(true);
+      setSearchLoading(true);
+      setError('');
+
+      const delayDebounceFn = setTimeout(async () => {
+        try {
+          const response = await axios.get(
+            `${API_BASE_URL}/api/messages/search?q=${encodeURIComponent(trimmedQuery)}`
+          );
+          setSearchResults(response.data.messages || []);
+        } catch (err) {
+          setError('Failed to search messages');
+          showToast('Failed to load search results', 'error');
+          console.error('Error searching messages:', err);
+        } finally {
+          setSearchLoading(false);
+        }
+      }, 300);
+
+      return () => clearTimeout(delayDebounceFn);
+    } else {
+      setIsSearching(false);
+      setSearchResults([]);
+      setSearchLoading(false);
+    }
+  }, [searchQuery]);
+
+  const scrollToTop = () => {
+    if (messagesContainerRef.current) {
+      messagesContainerRef.current.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  };
+
+  const handleScroll = () => {
+    if (messagesContainerRef.current) {
+      const scrollTop = messagesContainerRef.current.scrollTop;
+      // Clear unread count when user scrolls to top
+      if (scrollTop < 20) {
+        setUnreadCount(0);
+      }
+    }
   };
 
   const fetchMessages = async () => {
@@ -36,6 +138,7 @@ function App() {
       setMessages(response.data.messages || []);
     } catch (err) {
       setError('Failed to load messages');
+      showToast('Failed to load message feed', 'error');
       console.error('Error fetching messages:', err);
     } finally {
       setLoading(false);
@@ -45,25 +148,32 @@ function App() {
   const handleImageSelect = (e) => {
     const file = e.target.files[0];
     if (file) {
-      if (!file.type.startsWith('image/')) {
-        setError('Please select an image file');
-        return;
-      }
-
-      if (file.size > 5 * 1024 * 1024) {
-        setError('Image size must be less than 5MB');
-        return;
-      }
-
-      setSelectedImage(file);
-      setError('');
-
-      const reader = new FileReader();
-      reader.onloadend = () => {
-        setImagePreview(reader.result);
-      };
-      reader.readAsDataURL(file);
+      processFile(file);
     }
+  };
+
+  const processFile = (file) => {
+    if (!file.type.startsWith('image/')) {
+      setError('Please select an image file');
+      showToast('Failed to upload', 'error');
+      return;
+    }
+
+    if (file.size > 5 * 1024 * 1024) {
+      setError('Image size must be less than 5MB');
+      showToast('Failed to upload', 'error');
+      return;
+    }
+
+    setSelectedImage(file);
+    setError('');
+
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      setImagePreview(reader.result);
+    };
+    reader.readAsDataURL(file);
+    showToast('Image attached', 'success');
   };
 
   const removeImage = () => {
@@ -72,18 +182,25 @@ function App() {
     if (fileInputRef.current) {
       fileInputRef.current.value = '';
     }
+    showToast('Image removed', 'success');
   };
 
-  const handleSendMessage = async (e) => {
-    e.preventDefault();
-
+  const handleSendMessage = async () => {
     if (!username.trim()) {
       setError('Please enter your username');
+      showToast('Username is required', 'error');
       return;
     }
 
     if (!messageText.trim() && !selectedImage) {
       setError('Please enter a message or select an image');
+      showToast('Cannot send empty message', 'error');
+      return;
+    }
+
+    if (messageText.length > 500) {
+      setError('Message exceeds 500 character limit');
+      showToast('Message over limit', 'error');
       return;
     }
 
@@ -113,18 +230,20 @@ function App() {
       }
 
       setMessageText('');
+      showToast('Message sent', 'success');
+      setUnreadCount(0);
 
-      // Refresh messages to show the new one
+      // Optimistically insert and scroll to top (newest first)
       if (createdMessage) {
         setMessages((prev) => {
-          if (prev.some((msg) => msg.id === createdMessage.id)) {
-            return prev;
-          }
-          return [...prev, createdMessage];
+          if (prev.some((msg) => msg.id === createdMessage.id)) return prev;
+          return [createdMessage, ...prev];
         });
+        setTimeout(scrollToTop, 50);
       }
     } catch (err) {
       setError(err.response?.data?.error || 'Failed to send message');
+      showToast('Failed to send message', 'error');
       console.error('Error sending message:', err);
     } finally {
       setLoading(false);
@@ -132,130 +251,167 @@ function App() {
   };
 
   const handleDeleteMessage = async (messageId) => {
-    if (!window.confirm('Are you sure you want to delete this message?')) {
-      return;
-    }
-
     try {
-      await axios.delete(`${API_BASE_URL}/api/messages/${messageId}`);
+      // Optimistic delete for seamless realtime UX
       setMessages((prev) => prev.filter((msg) => msg.id !== messageId));
+      setSearchResults((prev) => prev.filter((msg) => msg.id !== messageId));
+      showToast('Message deleted', 'success');
+
+      await axios.delete(`${API_BASE_URL}/api/messages/${messageId}`);
     } catch (err) {
       setError(err.response?.data?.error || 'Failed to delete message');
+      showToast('Failed to delete message', 'error');
       console.error('Error deleting message:', err);
+      fetchMessages();
     }
   };
 
-  const formatTime = (timestamp) => {
-    const date = new Date(timestamp);
-    return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  // Drag & Drop event handlers
+  const handleDragEnter = (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.dataTransfer.types.includes('Files')) {
+      setIsDragging(true);
+    }
   };
+
+  const handleDragOver = (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.dataTransfer.types.includes('Files')) {
+      setIsDragging(true);
+    }
+  };
+
+  const handleDragLeave = (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    // Only leave if exiting the drag overlay itself
+    if (e.currentTarget === e.target || e.target.classList.contains('drag-overlay')) {
+      setIsDragging(false);
+    }
+  };
+
+  const handleDrop = (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setIsDragging(false);
+    
+    const file = e.dataTransfer.files[0];
+    if (file) {
+      processFile(file);
+    }
+  };
+
+  const activeMessages = isSearching ? searchResults : messages;
 
   return (
     <div className="App">
-      <header className="App-header">
-        <h1>💬 Chat App</h1>
-        <p>Send messages and share images</p>
-      </header>
+      <Header />
 
-      <main className="chat-container">
-        <div className="chat-messages" id="messages-container">
-          {loading && messages.length === 0 ? (
-            <div className="loading">Loading messages...</div>
-          ) : messages.length === 0 ? (
-            <div className="no-messages">
-              No messages yet. Start the conversation!
+      <main 
+        className="chat-container"
+        onDragEnter={handleDragEnter}
+        onDragOver={handleDragOver}
+      >
+        {/* Drag & Drop Visual Overlay */}
+        {isDragging && (
+          <div 
+            className="drag-overlay"
+            onDragOver={handleDragOver}
+            onDragLeave={handleDragLeave}
+            onDrop={handleDrop}
+          >
+            <div className="drag-overlay-content">
+              <span className="drag-icon">📥</span>
+              <h2>Drop image here to attach</h2>
+              <p>Supports JPG, PNG, GIF, WEBP up to 5MB</p>
             </div>
-          ) : (
-            messages.map((msg) => (
-              <div key={msg.id} className="message-item">
-                <div className="message-header">
-                  <span className="message-username">{msg.username}</span>
-                  <span className="message-time">{formatTime(msg.created_at)}</span>
-                </div>
-                {msg.image_url && (
-                  <div className="message-image">
-                    <img 
-                      src={`${API_BASE_URL}${msg.image_url}`} 
-                      alt="Shared" 
-                      onError={(e) => {
-                        e.target.style.display = 'none';
-                      }}
-                    />
-                  </div>
-                )}
-                {msg.message && (
-                  <div className="message-text">{msg.message}</div>
-                )}
-                <button
-                  className="delete-message-btn"
-                  onClick={() => handleDeleteMessage(msg.id)}
-                  title="Delete message"
-                >
-                  ×
-                </button>
-              </div>
-            ))
+          </div>
+        )}
+
+        <SearchBar
+          searchQuery={searchQuery}
+          setSearchQuery={setSearchQuery}
+          searchLoading={searchLoading}
+        />
+
+        {/* Message List Component */}
+        <div 
+          className="chat-messages" 
+          ref={messagesContainerRef} 
+          id="messages-container"
+          onScroll={handleScroll}
+        >
+          {error && <div className="error-message">{error}</div>}
+
+          {/* Floating Unread Messages Indicator */}
+          {unreadCount > 0 && (
+            <div 
+              className="unread-banner" 
+              onClick={() => { scrollToTop(); setUnreadCount(0); }}
+            >
+              ↑ {unreadCount} {unreadCount === 1 ? 'New Message' : 'New Messages'} (Click to view)
+            </div>
           )}
-          <div ref={messagesEndRef} />
+
+          {/* Message Count Header Banner */}
+          {!loading && !searchLoading && (
+            <div className="message-count-header">
+              {isSearching ? (
+                <span>Showing {searchResults.length} search results</span>
+              ) : (
+                <span>Messages: {messages.length} total</span>
+              )}
+            </div>
+          )}
+
+          {/* Loading, Empty, and Search States */}
+          {loading && !isSearching && messages.length === 0 ? (
+            <LoadingSkeleton />
+          ) : isSearching && searchLoading && searchResults.length === 0 ? (
+            <LoadingSkeleton />
+          ) : activeMessages.length === 0 ? (
+            <EmptyState type={isSearching ? 'search' : 'live'} />
+          ) : (
+            <div className="messages-list">
+              {activeMessages.map((msg) => (
+                <MessageCard
+                  key={msg.id}
+                  msg={msg}
+                  onDelete={handleDeleteMessage}
+                  API_BASE_URL={API_BASE_URL}
+                />
+              ))}
+            </div>
+          )}
         </div>
 
-        <form className="chat-input-form" onSubmit={handleSendMessage}>
-          {error && (
-            <div className="error-message">{error}</div>
-          )}
-
-          <div className="input-group">
-            <input
-              type="text"
-              placeholder="Your username"
-              value={username}
-              onChange={(e) => setUsername(e.target.value)}
-              className="username-input"
-              disabled={loading}
-            />
-          </div>
-
-          {imagePreview && (
-            <div className="image-preview">
-              <img src={imagePreview} alt="Preview" />
-              <button type="button" onClick={removeImage} className="remove-image-btn">
-                Remove
-              </button>
-            </div>
-          )}
-
-          <div className="input-group">
-            <input
-              type="text"
-              placeholder="Type your message..."
-              value={messageText}
-              onChange={(e) => setMessageText(e.target.value)}
-              className="message-input"
-              disabled={loading}
-            />
-            <label className="image-upload-label">
-              <input
-                ref={fileInputRef}
-                type="file"
-                accept="image/*"
-                onChange={handleImageSelect}
-                disabled={loading}
-                style={{ display: 'none' }}
-              />
-              📷
-            </label>
-          </div>
-
-          <button
-            type="submit"
-            className="send-button"
-            disabled={loading || (!messageText.trim() && !selectedImage)}
-          >
-            {loading ? 'Sending...' : 'Send'}
-          </button>
-        </form>
+        <Composer
+          username={username}
+          setUsername={setUsername}
+          messageText={messageText}
+          setMessageText={setMessageText}
+          selectedImage={selectedImage}
+          imagePreview={imagePreview}
+          handleImageSelect={handleImageSelect}
+          removeImage={removeImage}
+          handleSendMessage={handleSendMessage}
+          loading={loading}
+          fileInputRef={fileInputRef}
+        />
       </main>
     </div>
+  );
+}
+
+function App() {
+  return (
+    <ToastProvider>
+      <PusherProvider>
+        <AppContent />
+      </PusherProvider>
+    </ToastProvider>
   );
 }
 
